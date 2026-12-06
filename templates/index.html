@@ -124,7 +124,11 @@
             </div>
 
             {{if .Error}}
-                <p class="result-empty">Correct the form error and generate again.</p>
+                {{if .Error.Field}}
+                    <p class="result-empty">Correct the form error and generate again.</p>
+                {{else}}
+                    <p class="result-empty">No artwork was generated.</p>
+                {{end}}
             {{else if or .Art .Lines}}
                 <div id="copy-source" hidden>{{or .Art .CopyText}}</div>
                 <p id="copy-status" class="field-description" role="status" aria-atomic="true"></p>

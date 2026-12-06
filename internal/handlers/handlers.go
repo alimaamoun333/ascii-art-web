@@ -4,11 +4,18 @@ import (
 	"ascii-art-web/internal/renderer"
 	"bytes"
 	"errors"
+	"fmt"
 	"html/template"
+	"io"
 	"log"
 	"net/http"
 	"strings"
 	"sync"
+)
+
+const (
+	maxFormBodyBytes = 16 * 1024
+	maxTextBytes     = 1024
 )
 
 var (
@@ -60,11 +67,20 @@ func Generate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	data := defaultPageData()
-	data.Input = strings.ReplaceAll(r.FormValue("text"), "\r\n", "\n")
-	data.Target = strings.ReplaceAll(r.FormValue("target"), "\r\n", "\n")
-	banner := r.FormValue("banner")
-	alignment := r.FormValue("alignment")
-	submittedColor := r.FormValue("color")
+	if err := parseSubmittedForm(w, r); err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			renderFormError(w, http.StatusRequestEntityTooLarge, data, "", "The submitted form is too large. Shorten the text or target and try again.")
+		} else {
+			renderFormError(w, http.StatusBadRequest, data, "", "The submitted form could not be read. Reload the page and submit it again.")
+		}
+		return
+	}
+	data.Input = strings.ReplaceAll(r.Form.Get("text"), "\r\n", "\n")
+	data.Target = strings.ReplaceAll(r.Form.Get("target"), "\r\n", "\n")
+	banner := r.Form.Get("banner")
+	alignment := r.Form.Get("alignment")
+	submittedColor := r.Form.Get("color")
 
 	data.Alignment = validateAlignment(alignment)
 	bannerValid := validBanner(banner)
@@ -76,32 +92,36 @@ func Generate(w http.ResponseWriter, r *http.Request) {
 		data.Color = color
 	}
 
+	if len(data.Input) > maxTextBytes {
+		renderFormError(w, http.StatusBadRequest, data, "text", fmt.Sprintf("Text is too long. Enter at most %d bytes of text.", maxTextBytes))
+		return
+	}
 	if strings.TrimSpace(data.Input) == "" {
-		renderFormError(w, data, "text", "Text cannot be empty. Enter text to generate ASCII art.")
+		renderFormError(w, http.StatusBadRequest, data, "text", "Text cannot be empty. Enter text to generate ASCII art.")
 		return
 	}
 	if !bannerValid {
-		renderFormError(w, data, "banner", "Invalid banner. Choose Standard, Shadow, or Thinkertoy.")
+		renderFormError(w, http.StatusBadRequest, data, "banner", "Invalid banner. Choose Standard, Shadow, or Thinkertoy.")
 		return
 	}
 	if colorErr != nil {
-		renderFormError(w, data, "color", "Invalid color. Choose a color from the list.")
+		renderFormError(w, http.StatusBadRequest, data, "color", "Invalid color. Choose a color from the list.")
 		return
 	}
 	if len(data.Target) > len(data.Input) {
-		renderFormError(w, data, "target", "Target cannot be longer than text. Shorten the target or leave it blank.")
+		renderFormError(w, http.StatusBadRequest, data, "target", "Target cannot be longer than text. Shorten the target or leave it blank.")
 		return
 	}
 	shapes, err := renderer.GetShapes(data.Banner)
 	if err != nil {
-		internalServerError(w, err)
+		renderGenerationError(w, data, err)
 		return
 	}
 	if err := validateTarget(data.Target, shapes); err != nil {
 		if errors.Is(err, renderer.ErrUnsupportedCharacter) {
-			renderFormError(w, data, "target", "Unsupported character in the target. Use printable ASCII characters.")
+			renderFormError(w, http.StatusBadRequest, data, "target", "Unsupported character in the target. Use printable ASCII characters.")
 		} else {
-			internalServerError(w, err)
+			renderGenerationError(w, data, err)
 		}
 		return
 	}
@@ -118,9 +138,9 @@ func Generate(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		if errors.Is(err, renderer.ErrUnsupportedCharacter) {
-			renderFormError(w, data, "text", "Unsupported character in the text. Use printable ASCII characters and newlines.")
+			renderFormError(w, http.StatusBadRequest, data, "text", "Unsupported character in the text. Use printable ASCII characters and newlines.")
 		} else {
-			internalServerError(w, err)
+			renderGenerationError(w, data, err)
 		}
 		return
 	}
@@ -129,6 +149,27 @@ func Generate(w http.ResponseWriter, r *http.Request) {
 		data.CopyText = renderer.PlainText(data.Lines)
 	}
 	renderPage(w, http.StatusOK, data)
+}
+
+func parseSubmittedForm(w http.ResponseWriter, r *http.Request) error {
+	body := http.MaxBytesReader(w, r.Body, maxFormBodyBytes)
+
+	// Read the whole bounded body so the limit also covers unparsed data,
+	// including a multipart epilogue or a body with an unsupported content type.
+	raw, err := io.ReadAll(body)
+	if err != nil {
+		return err
+	}
+	r.Body = io.NopCloser(bytes.NewReader(raw))
+
+	if err := r.ParseForm(); err != nil {
+		return err
+	}
+	err = r.ParseMultipartForm(maxFormBodyBytes)
+	if errors.Is(err, http.ErrNotMultipart) {
+		return nil
+	}
+	return err
 }
 
 func validBanner(banner string) bool {
@@ -173,9 +214,14 @@ func validateAlignment(alignment string) string {
 	}
 }
 
-func renderFormError(w http.ResponseWriter, data PageData, field, message string) {
+func renderFormError(w http.ResponseWriter, status int, data PageData, field, message string) {
 	data.Error = &formError{Field: field, Message: message}
-	renderPage(w, http.StatusBadRequest, data)
+	renderPage(w, status, data)
+}
+
+func renderGenerationError(w http.ResponseWriter, data PageData, err error) {
+	log.Printf("ASCII art generation failed: %v", err)
+	renderFormError(w, http.StatusInternalServerError, data, "", "Something went wrong while generating your ASCII art. Try again later.")
 }
 
 func internalServerError(w http.ResponseWriter, err error) {

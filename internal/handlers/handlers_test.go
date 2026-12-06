@@ -3,9 +3,12 @@ package handlers
 import (
 	"ascii-art-web/internal/banner"
 	"ascii-art-web/internal/renderer"
+	"bytes"
 	"errors"
 	"html"
 	"html/template"
+	"log"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -510,15 +513,126 @@ func assertTargetValue(t *testing.T, body, value string) {
 
 func assertFormError(t *testing.T, rec *httptest.ResponseRecorder) {
 	t.Helper()
-	if rec.Code != http.StatusBadRequest || rec.Header().Get("Content-Type") != "text/html; charset=utf-8" {
-		t.Fatalf("expected an HTML 400 response, got %d (%s)", rec.Code, rec.Header().Get("Content-Type"))
+	assertErrorPage(t, rec, http.StatusBadRequest)
+}
+
+func assertErrorPage(t *testing.T, rec *httptest.ResponseRecorder, status int) {
+	t.Helper()
+	if rec.Code != status || rec.Header().Get("Content-Type") != "text/html; charset=utf-8" {
+		t.Fatalf("expected an HTML %d response, got %d (%s)", status, rec.Code, rec.Header().Get("Content-Type"))
 	}
 	body := rec.Body.String()
 	if !strings.Contains(body, `class="form-error" role="alert"`) || !strings.Contains(body, `id="form-error-message"`) {
 		t.Error("expected an inline alert with a message")
 	}
-	if strings.Contains(body, `class="art-viewport"`) || strings.Contains(body, "<pre") {
-		t.Error("error response contains generated artwork")
+	for _, markup := range []string{`class="art-viewport"`, "<pre", `id="copy-source"`, `id="copy-art"`} {
+		if strings.Contains(body, markup) {
+			t.Errorf("error response contains artwork or copy markup %q", markup)
+		}
+	}
+}
+
+func TestGenerate_RejectsMalformedForms(t *testing.T) {
+	tests := []struct {
+		name, path, contentType, body string
+	}{
+		{"invalid percent encoding", "/ascii-art", "application/x-www-form-urlencoded", "text=Hi&banner=standard&extra=%QZ"},
+		{"malformed query", "/ascii-art?extra=%QZ", "application/x-www-form-urlencoded", "text=Hi&banner=standard"},
+		{"missing multipart boundary", "/ascii-art", "multipart/form-data", "text=Hi&banner=standard"},
+		{"truncated multipart", "/ascii-art", "multipart/form-data; boundary=fixture", "--fixture\r\nContent-Disposition: form-data; name=\"text\"\r\n\r\nHi"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body))
+			req.Header.Set("Content-Type", tc.contentType)
+			rec := httptest.NewRecorder()
+			Generate(rec, req)
+
+			assertFormError(t, rec)
+			body := rec.Body.String()
+			if !strings.Contains(body, "The submitted form could not be read.") {
+				t.Error("expected a generic form-parsing error")
+			}
+			for _, fragment := range []string{"%QZ", "unexpected EOF", `aria-invalid="true"`, ">\nHi</textarea>"} {
+				if strings.Contains(body, fragment) {
+					t.Errorf("malformed submission exposed partial values or internal details: %q", fragment)
+				}
+			}
+		})
+	}
+}
+
+func TestGenerate_EncodedBodyLimit(t *testing.T) {
+	const urlEncoded = "application/x-www-form-urlencoded"
+	const prefix = "text=Hi&banner=standard&padding="
+	exact := prefix + strings.Repeat("x", maxFormBodyBytes-len(prefix))
+	var multipartBody strings.Builder
+	writer := multipart.NewWriter(&multipartBody)
+	if err := writer.WriteField("text", "Hi"); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.WriteField("banner", "standard"); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	multipartType := writer.FormDataContentType()
+
+	tests := []struct {
+		name, contentType, body string
+		unknownLength           bool
+		wantStatus              int
+	}{
+		{"exact limit", urlEncoded, exact, false, http.StatusOK},
+		{"one byte over", urlEncoded, exact + "x", false, http.StatusRequestEntityTooLarge},
+		{"unknown length over limit", urlEncoded, exact + "x", true, http.StatusRequestEntityTooLarge},
+		{"valid multipart", multipartType, multipartBody.String(), false, http.StatusOK},
+		{"multipart epilogue over limit", multipartType, multipartBody.String() + strings.Repeat("x", maxFormBodyBytes), true, http.StatusRequestEntityTooLarge},
+		{"unparsed content type over limit", "text/plain", exact + "x", true, http.StatusRequestEntityTooLarge},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/ascii-art", strings.NewReader(tc.body))
+			req.Header.Set("Content-Type", tc.contentType)
+			if tc.unknownLength {
+				req.ContentLength = -1
+			}
+			rec := httptest.NewRecorder()
+			Generate(rec, req)
+			if tc.wantStatus == http.StatusOK {
+				if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `id="copy-source"`) {
+					t.Fatalf("expected successful generation, got HTTP %d", rec.Code)
+				}
+				return
+			}
+
+			assertErrorPage(t, rec, tc.wantStatus)
+			body := rec.Body.String()
+			if !strings.Contains(body, "The submitted form is too large.") || strings.Contains(body, ">\nHi</textarea>") {
+				t.Error("expected a safe oversized-form response without partial values")
+			}
+		})
+	}
+}
+
+func TestGenerate_TextLimitAfterNewlineNormalization(t *testing.T) {
+	normalized := strings.Repeat("A\n", maxTextBytes/2-1) + "Hi"
+	input := strings.ReplaceAll(normalized, "\n", "\r\n")
+	values := url.Values{"text": {input}, "banner": {"shadow"}, "alignment": {"right"}, "color": {"blue"}, "target": {"Hi"}}
+	atLimit := submitForm(values)
+	if atLimit.Code != http.StatusOK || !strings.Contains(atLimit.Body.String(), `id="copy-source"`) {
+		t.Fatalf("normalized text at the limit should generate artwork, got HTTP %d", atLimit.Code)
+	}
+
+	values.Set("text", input+"Z")
+	rejected := submitForm(values)
+	assertFormError(t, rejected)
+	body := rejected.Body.String()
+	assertSelectedOptions(t, body, "shadow", "right", "blue")
+	assertTargetValue(t, body, "Hi")
+	if !strings.Contains(body, "Text is too long.") || !strings.Contains(body, ">\n"+normalized+"Z</textarea>") {
+		t.Error("expected a text length error with the complete normalized input")
 	}
 }
 
@@ -896,6 +1010,56 @@ func TestHome_TemplateFailure(t *testing.T) {
 	assertSafeServerError(t, rec)
 }
 
+func TestGenerate_InternalFailurePreservesForm(t *testing.T) {
+	home := httptest.NewRecorder()
+	Home(home, httptest.NewRequest(http.MethodGet, "/", nil))
+	if home.Code != http.StatusOK {
+		t.Fatalf("could not load the real template, got HTTP %d", home.Code)
+	}
+
+	t.Chdir(t.TempDir())
+	renderer.ResetShapes()
+	t.Cleanup(renderer.ResetShapes)
+	logged := captureServerLog(t)
+	const text = "Hi <Go>"
+	const target = "<Go>"
+	rec := submitForm(url.Values{"text": {text}, "banner": {"shadow"}, "alignment": {"justify"}, "color": {"cyan"}, "target": {target}})
+
+	assertErrorPage(t, rec, http.StatusInternalServerError)
+	body := rec.Body.String()
+	assertSelectedOptions(t, body, "shadow", "justify", "cyan")
+	assertTargetValue(t, body, target)
+	if !strings.Contains(body, ">\n"+html.EscapeString(text)+"</textarea>") ||
+		!strings.Contains(body, "Something went wrong while generating your ASCII art.") {
+		t.Error("expected the submitted text and a generic generation error")
+	}
+	for _, fragment := range []string{"banners/", "standard.txt", `aria-invalid="true"`} {
+		if strings.Contains(body, fragment) {
+			t.Errorf("internal failure should not expose %q", fragment)
+		}
+	}
+	if !strings.Contains(logged.String(), "banners/standard.txt") {
+		t.Error("expected the underlying banner load error in the server log")
+	}
+}
+
+func TestRenderGenerationError_OmitsPartialArtwork(t *testing.T) {
+	data := defaultPageData()
+	data.Art = "partial artwork fixture"
+	data.CopyText = "partial copy fixture"
+
+	rec := httptest.NewRecorder()
+	captureServerLog(t)
+	renderGenerationError(rec, data, errors.New("renderer fixture failure"))
+
+	assertErrorPage(t, rec, http.StatusInternalServerError)
+	for _, fragment := range []string{data.Art, data.CopyText, "renderer fixture failure"} {
+		if strings.Contains(rec.Body.String(), fragment) {
+			t.Errorf("internal failure leaked %q", fragment)
+		}
+	}
+}
+
 func TestGenerate_TemplateExecutionFailure(t *testing.T) {
 	oldTmpl, oldErr, oldOnce := tmpl, tmplErr, tmplOnce
 	defer func() {
@@ -913,6 +1077,50 @@ func TestGenerate_TemplateExecutionFailure(t *testing.T) {
 	t.Run("validation error", func(t *testing.T) {
 		assertSafeServerError(t, submitForm(url.Values{}))
 	})
+	t.Run("internal generation error", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		renderGenerationError(rec, defaultPageData(), errors.New("renderer fixture failure"))
+		assertSafeServerError(t, rec)
+	})
+}
+
+func TestRenderPage_LogsWriteFailureWithoutReplacingResponse(t *testing.T) {
+	w := &failingResponseWriter{ResponseRecorder: httptest.NewRecorder()}
+	logged := captureServerLog(t)
+
+	Home(w, httptest.NewRequest(http.MethodGet, "/", nil))
+
+	if len(w.statuses) != 1 || w.statuses[0] != http.StatusOK || w.writes != 1 {
+		t.Errorf("expected a single HTTP 200 commitment and one body write, got statuses %v and %d writes", w.statuses, w.writes)
+	}
+	if !strings.Contains(logged.String(), "fixture write failure") {
+		t.Error("expected the response write failure in the server log")
+	}
+}
+
+type failingResponseWriter struct {
+	*httptest.ResponseRecorder
+	statuses []int
+	writes   int
+}
+
+func (w *failingResponseWriter) WriteHeader(status int) {
+	w.statuses = append(w.statuses, status)
+	w.ResponseRecorder.WriteHeader(status)
+}
+
+func (w *failingResponseWriter) Write([]byte) (int, error) {
+	w.writes++
+	return 0, errors.New("fixture write failure")
+}
+
+func captureServerLog(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	output := log.Writer()
+	var logged bytes.Buffer
+	log.SetOutput(&logged)
+	t.Cleanup(func() { log.SetOutput(output) })
+	return &logged
 }
 
 func assertSafeServerError(t *testing.T, rec *httptest.ResponseRecorder) {

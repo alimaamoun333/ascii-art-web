@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -1215,6 +1216,35 @@ func TestRenderBlocks(t *testing.T) {
 			}
 			if !reflect.DeepEqual(got, tt.expected) {
 				t.Fatalf("RenderBlocks() = %#v, expected %#v", got, tt.expected)
+			}
+		})
+	}
+}
+
+func TestPlainText_BlockHeightAndBlankLines(t *testing.T) {
+	const input = "  Hi Go \n\n\nEnd"
+	for _, banner := range []string{"standard", "shadow", "thinkertoy"} {
+		t.Run(banner, func(t *testing.T) {
+			lines, err := GenerateBlocks(input, banner, "Go")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(lines) != 4 || len(lines[1].Blocks) != 0 || len(lines[2].Blocks) != 0 {
+				t.Fatal("expected four logical lines with two empty block lists in the middle")
+			}
+			for lineIndex, line := range lines {
+				for blockIndex, block := range line.Blocks {
+					if got := len(block.Rows); got != 8 {
+						t.Fatalf("line %d block %d has %d rows, want 8", lineIndex, blockIndex, got)
+					}
+				}
+			}
+			want, err := GenerateArt(input, banner)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := PlainText(lines); got != want || strings.Count(got, "\n") != 31 {
+				t.Error("copy text must match all 32 rows of the plain renderer across the four logical lines")
 			}
 		})
 	}

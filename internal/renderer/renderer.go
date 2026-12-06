@@ -360,7 +360,8 @@ func GenerateBlocks(text string, bannerName string, target string) ([]RenderedLi
 
 }
 
-// PlainText joins the rendered blocks row by row, independent of color or alignment.
+// PlainText joins the blocks from GenerateBlocks row by row, ignoring color and
+// alignment. Each block has exactly glyphHeight rows, and empty lines have no blocks.
 func PlainText(lines []RenderedLine) string {
 	var text strings.Builder
 	for lineIndex, line := range lines {
