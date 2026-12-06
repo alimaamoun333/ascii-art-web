@@ -10,6 +10,8 @@ import (
 	"sync"
 )
 
+const glyphHeight = 8
+
 var (
 	standardShapes map[rune][]string
 	tinnkerShapes  map[rune][]string
@@ -106,7 +108,7 @@ func RenderLine(shapes map[rune][]string, text string) ([]string, error) {
 	if text == "" {
 		return nil, ErrEmptyText
 	}
-	rows := make([]string, 8)
+	rows := make([]string, glyphHeight)
 
 	for _, char := range text {
 		shape, err := RenderCharacter(shapes, char)
@@ -114,7 +116,7 @@ func RenderLine(shapes map[rune][]string, text string) ([]string, error) {
 			return nil, err
 		}
 
-		for i := 0; i < 8; i++ {
+		for i := range glyphHeight {
 			rows[i] += shape[i]
 		}
 	}
@@ -132,7 +134,7 @@ func Render(shapes map[rune][]string, text string) ([]string, error) {
 	rows := []string{}
 	for _, line := range lines {
 		if line == "" {
-			for i := 0; i < 8; i++ {
+			for range glyphHeight {
 				rows = append(rows, "")
 			}
 		} else {
@@ -233,9 +235,9 @@ func RenderSelected(shapes map[rune][]string, text string, target string) ([]Row
 		mergedRanges := layout.MergeRanges(ranges)
 
 		// 6. Process the eight rendered rows of this line.
-		for rowIndex := 0; rowIndex < 8; rowIndex++ {
+		for rowIndex := range glyphHeight {
 
-			actualRowIndex := lineIndex*8 + rowIndex
+			actualRowIndex := lineIndex*glyphHeight + rowIndex
 			renderedRow := rendered[actualRowIndex]
 
 			rowBoundaries := boundaries[lineIndex][rowIndex]
@@ -356,4 +358,23 @@ func GenerateBlocks(text string, bannerName string, target string) ([]RenderedLi
 
 	return renderedLines, nil
 
+}
+
+// PlainText joins the rendered blocks row by row, independent of color or alignment.
+func PlainText(lines []RenderedLine) string {
+	var text strings.Builder
+	for lineIndex, line := range lines {
+		// Blank logical lines have no blocks but still occupy a full glyph height.
+		for rowIndex := range glyphHeight {
+			if lineIndex != 0 || rowIndex != 0 {
+				text.WriteByte('\n')
+			}
+			for _, block := range line.Blocks {
+				for _, segment := range block.Rows[rowIndex].Segments {
+					text.WriteString(segment.Text)
+				}
+			}
+		}
+	}
+	return text.String()
 }

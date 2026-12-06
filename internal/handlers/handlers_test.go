@@ -406,6 +406,80 @@ func TestGenerate_WholeResultColor(t *testing.T) {
 	}
 }
 
+func TestGenerate_CopySourceMatchesRenderer(t *testing.T) {
+	const multiline = "\r\n  Hi  Go & < > \" '  \r\n\r\n\r\nEnd  \r\n"
+	tests := []struct {
+		name, text, alignment, color, target string
+	}{
+		{name: "plain", text: "Hi Go", alignment: "left", color: "black"},
+		{name: "plain multiline", text: multiline, alignment: "center", color: "green"},
+		{name: "matching target", text: multiline, alignment: "right", color: "cyan", target: "Go"},
+		{name: "nonmatching target", text: multiline, alignment: "left", color: "magenta", target: "Missing"},
+		{name: "justified whole result", text: multiline, alignment: "justify", color: "red"},
+		{name: "justified matching target", text: multiline, alignment: "justify", color: "blue", target: "Go"},
+		{name: "justified whitespace target", text: multiline, alignment: "justify", color: "white", target: " "},
+		{name: "justified nonmatching target", text: multiline, alignment: "justify", color: "yellow", target: "Missing"},
+	}
+
+	for _, banner := range []string{"standard", "shadow", "thinkertoy"} {
+		for _, tc := range tests {
+			t.Run(banner+"/"+tc.name, func(t *testing.T) {
+				want, err := renderer.GenerateArt(tc.text, banner)
+				if err != nil {
+					t.Fatal(err)
+				}
+				rec := submitForm(url.Values{
+					"text": {tc.text}, "banner": {banner}, "alignment": {tc.alignment}, "color": {tc.color}, "target": {tc.target},
+				})
+				if rec.Code != http.StatusOK {
+					t.Fatalf("expected 200, got %d", rec.Code)
+				}
+				body := rec.Body.String()
+				_, source, found := strings.Cut(body, `<div id="copy-source" hidden>`)
+				if !found {
+					t.Fatal("generated page has no canonical copy source")
+				}
+				escaped, _, closed := strings.Cut(source, "</div>")
+				if !closed || escaped != html.EscapeString(want) {
+					t.Errorf("escaped copy source = %q, want %q", escaped, html.EscapeString(want))
+				}
+				if !strings.Contains(body, `<button id="copy-art" class="button button-secondary" type="button" hidden>Copy ASCII Art</button>`) ||
+					!strings.Contains(body, `<p id="copy-status" class="field-description" role="status" aria-atomic="true"></p>`) ||
+					!strings.Contains(body, `<script src="/static/js/clipboard.js" defer></script>`) {
+					t.Error("generated page is missing the progressively enhanced copy control or status region")
+				}
+			})
+		}
+	}
+}
+
+func TestCopyControlsAbsentWithoutArtwork(t *testing.T) {
+	home := httptest.NewRecorder()
+	Home(home, httptest.NewRequest(http.MethodGet, "/", nil))
+	invalid := submitForm(url.Values{"text": {" "}, "banner": {"standard"}})
+
+	for _, tc := range []struct {
+		name string
+		rec  *httptest.ResponseRecorder
+		code int
+	}{
+		{"initial page", home, http.StatusOK},
+		{"validation error", invalid, http.StatusBadRequest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.rec.Code != tc.code {
+				t.Fatalf("expected status %d, got %d", tc.code, tc.rec.Code)
+			}
+			body := tc.rec.Body.String()
+			for _, token := range []string{`id="copy-art"`, `id="copy-source"`, `id="copy-status"`, "/static/js/clipboard.js"} {
+				if strings.Contains(body, token) {
+					t.Errorf("page without artwork unexpectedly contains %q", token)
+				}
+			}
+		})
+	}
+}
+
 func submitForm(values url.Values) *httptest.ResponseRecorder {
 	req := httptest.NewRequest(http.MethodPost, "/ascii-art", strings.NewReader(values.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")

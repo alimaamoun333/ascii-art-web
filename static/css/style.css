@@ -266,6 +266,10 @@ select:hover {
     text-align: center;
 }
 
+#copy-status:empty {
+    position: absolute;
+}
+
 .art-viewport {
     min-width: 0;
     overflow-x: auto;

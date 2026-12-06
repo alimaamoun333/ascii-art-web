@@ -20,6 +20,7 @@ var (
 type PageData struct {
 	Art              string
 	Lines            []renderer.RenderedLine
+	CopyText         string
 	Input            string
 	Banner           string
 	Alignment        string
@@ -124,6 +125,9 @@ func Generate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if len(data.Lines) != 0 {
+		data.CopyText = renderer.PlainText(data.Lines)
+	}
 	renderPage(w, http.StatusOK, data)
 }
 

@@ -118,11 +118,17 @@
         <section class="panel" aria-labelledby="result-heading">
             <div class="heading-row">
                 <h2 id="result-heading">Generated Result</h2>
+                {{if and (not .Error) (or .Art .Lines)}}
+                    <button id="copy-art" class="button button-secondary" type="button" hidden>Copy ASCII Art</button>
+                {{end}}
             </div>
 
             {{if .Error}}
                 <p class="result-empty">Correct the form error and generate again.</p>
             {{else if or .Art .Lines}}
+                <div id="copy-source" hidden>{{or .Art .CopyText}}</div>
+                <p id="copy-status" class="field-description" role="status" aria-atomic="true"></p>
+                <script src="/static/js/clipboard.js" defer></script>
                 <div class="art-viewport" data-color="{{.Color}}" tabindex="0" role="group" aria-label="ASCII art output">
                     {{if .Art}}
                         <figure class="art-container align-{{if .Alignment}}{{.Alignment}}{{else}}left{{end}}">
