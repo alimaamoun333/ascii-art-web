@@ -8,146 +8,142 @@
     <link rel="stylesheet" href="/static/css/style.css">
 </head>
 <body>
-    <header>
-        <h1>ASCII Art Generator</h1>
-        <p>Convert your text into ASCII banner graphics.</p>
+    <header class="site-header">
+        <div class="container heading-row">
+            <div class="site-brand">
+                <svg class="terminal-icon" width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+                    <rect x="2.5" y="4.5" width="19" height="15" rx="2"></rect>
+                    <path d="m6.5 9 3 3-3 3m6 0h4"></path>
+                </svg>
+                <h1>ASCII Art Generator</h1>
+            </div>
+        </div>
     </header>
 
-    <hr>
+    <main class="container page-content">
+        <p class="page-description">Convert your text into ASCII banner graphics.</p>
 
-    <main>
-        <!-- Input Form Section -->
-        <section aria-labelledby="form-heading">
+        <section class="panel" aria-labelledby="form-heading">
             <h2 id="form-heading">Input Text and Options</h2>
 
-            <form action="/ascii-art" method="POST">
-                <fieldset>
-                    <legend>Text Input</legend>
-                    <p>
-                        <label for="text"><strong>Enter your text:</strong></label>
-                    </p>
-                    <p>
-                        <textarea
-                            id="text"
-                            name="text"
-                            rows="6"
-                            cols="60"
-                            placeholder="Type text here (ASCII characters 32-126)..."
-                            required
-                            autofocus
-                        >{{.Input}}</textarea>
-                    </p>
-                    <p>
-                        <small>Supported characters: standard printable ASCII characters and newlines.</small>
-                    </p>
+            {{if .Error}}
+                <div class="form-error" role="alert">
+                    <strong>Could not generate ASCII art</strong>
+                    <p id="form-error-message">{{.Error.Message}}</p>
+                </div>
+            {{end}}
+
+            <form class="generator-form" action="/ascii-art" method="POST">
+                <div class="form-field">
+                    <label for="text">Enter your text</label>
+                    <textarea
+                        id="text"
+                        name="text"
+                        rows="6"
+                        placeholder="Type text here"
+                        aria-describedby="text-help{{if and .Error (eq .Error.Field "text")}} form-error-message{{end}}"
+                        {{if and .Error (eq .Error.Field "text")}}aria-invalid="true"{{end}}
+                        required
+                    >{{"\n"}}{{.Input}}</textarea>
+                    <p class="field-description" id="text-help">Use printable ASCII characters and newlines.</p>
+                </div>
+
+                <div class="form-field">
+                    <label for="banner">Banner style</label>
+                    <select id="banner" name="banner" required{{if and .Error (eq .Error.Field "banner")}} aria-invalid="true" aria-describedby="form-error-message"{{end}}>
+                        <option value="standard"{{if eq .Banner "standard"}} selected{{end}}>Standard</option>
+                        <option value="shadow"{{if eq .Banner "shadow"}} selected{{end}}>Shadow</option>
+                        <option value="thinkertoy"{{if eq .Banner "thinkertoy"}} selected{{end}}>Thinkertoy</option>
+                    </select>
+                </div>
+
+                <fieldset class="customization">
+                    <legend>Customization</legend>
+                    <div class="customization-grid">
+                        <div class="form-field">
+                            <label for="alignment">Alignment</label>
+                            <select id="alignment" name="alignment">
+                                <option value="left"{{if eq .Alignment "left"}} selected{{end}}>Left</option>
+                                <option value="center"{{if eq .Alignment "center"}} selected{{end}}>Center</option>
+                                <option value="right"{{if eq .Alignment "right"}} selected{{end}}>Right</option>
+                                <option value="justify"{{if eq .Alignment "justify"}} selected{{end}}>Justify</option>
+                            </select>
+                        </div>
+                        <div class="form-field">
+                            <label for="color">Color</label>
+                            <select id="color" name="color" required{{if and .Error (eq .Error.Field "color")}} aria-invalid="true" aria-describedby="form-error-message"{{end}}>
+                                <option value="black"{{if eq .Color "black"}} selected{{end}}>Black</option>
+                                <option value="red"{{if eq .Color "red"}} selected{{end}}>Red</option>
+                                <option value="green"{{if eq .Color "green"}} selected{{end}}>Green</option>
+                                <option value="yellow"{{if eq .Color "yellow"}} selected{{end}}>Yellow</option>
+                                <option value="blue"{{if eq .Color "blue"}} selected{{end}}>Blue</option>
+                                <option value="magenta"{{if eq .Color "magenta"}} selected{{end}}>Magenta</option>
+                                <option value="cyan"{{if eq .Color "cyan"}} selected{{end}}>Cyan</option>
+                                <option value="white"{{if eq .Color "white"}} selected{{end}}>White</option>
+                            </select>
+                        </div>
+                        <div class="form-field target-field">
+                            <label for="target">Text to color (optional)</label>
+                            <input
+                                type="text"
+                                id="target"
+                                name="target"
+                                value="{{.Target}}"
+                                aria-describedby="target-help{{if and .Error (eq .Error.Field "target")}} form-error-message{{end}}"
+                                {{if and .Error (eq .Error.Field "target")}}aria-invalid="true"{{end}}
+                            >
+                            <p class="field-description" id="target-help">Matching is case-sensitive. Leave the target blank to color the entire result.</p>
+                        </div>
+                    </div>
                 </fieldset>
 
-                <br>
-
-                <fieldset>
-                    <legend>Banner Style</legend>
-                    <p>
-                        <label for="banner"><strong>Choose banner font:</strong></label>
-                        <select id="banner" name="banner" required>
-                            <option value="standard" selected>Standard</option>
-                            <option value="shadow">Shadow</option>
-                            <option value="thinkertoy">Thinkertoy</option>
-                        </select>
-                    </p>
-                </fieldset>
-
-                <fieldset>
-                    <legend>Alignment</legend>
-                    <p>
-                        <label for="alignment"><strong>Choose alignment:</strong></label>
-                        <select id="alignment" name="alignment">
-                            <option value="left" selected>Left</option>
-                            <option value="center">Center</option>
-                            <option value="right">Right</option>
-                            <option value="justify">Justify</option>
-                        </select>
-                    </p>
-                </fieldset>
-
-                <fieldset>
-                    <legend>Color</legend>
-                    <p>
-                        <label for="color"><strong>Choose text color:</strong></label>
-                        <select id="color" name="color" required>
-                            <option value="black" selected>Black</option>
-                            <option value="red">Red</option>
-                            <option value="green">Green</option>
-                            <option value="yellow">Yellow</option>
-                            <option value="blue">Blue</option>
-                            <option value="magenta">Magenta</option>
-                            <option value="cyan">Cyan</option>
-                            <option value="white">White</option>
-                        </select>
-                    </p>
-                    <p>
-                        <label for="target"><strong>Text to color (optional):</strong></label>
-                    </p>
-                    <p>
-                        <input
-                            type="text"
-                            id="target"
-                            name="target"
-                            placeholder="Leave empty to color all text"
-                        >
-                    </p>
-                    <p>
-                        <small>Enter the exact text to color. Matching is case-sensitive. Leave empty to color the entire result.</small>
-                    </p>
-                </fieldset>
-
-                <br>
-
-                <div>
-                    <button type="submit"><strong>Generate ASCII Art</strong></button>
-                    <button type="button" onclick="document.getElementById('text').value = '';">Clear Text</button>
+                <div class="form-actions">
+                    <button class="button button-primary" type="submit">Generate ASCII Art</button>
+                    <button class="button button-secondary" type="button" onclick="document.getElementById('text').value = '';">Clear Text</button>
                 </div>
             </form>
         </section>
 
-        <br>
-        <hr>
+        <section class="panel" aria-labelledby="result-heading">
+            <div class="heading-row">
+                <h2 id="result-heading">Generated Result</h2>
+            </div>
 
-        <!-- Result Section -->
-        <section aria-labelledby="result-heading">
-            <h2 id="result-heading">Generated Result</h2>
-
-            {{if .Art}}
-                <figure class="art-container align-{{if .Alignment}}{{.Alignment}}{{else}}left{{end}}">
-                    <pre class="color-{{.Color}}"><code>{{.Art}}</code></pre>
-                </figure>
-            {{else if .Lines}}
-                {{- range .Lines -}}
-                    <figure class="art-container align-{{if $.Alignment}}{{$.Alignment}}{{else}}left{{end}}">
-                        {{- range .Blocks -}}
-                            <pre class="{{if and .Justify (eq $.Alignment "justify")}}justify-space{{end}}"><code>{{- range $index, $row := .Rows -}}
-                                {{- if gt $index 0}}{{"\n"}}{{end -}}
-                                {{- range $row.Segments -}}
-                                    {{- if .Colored -}}
-                                        <span class="color-{{$.Color}}">{{.Text}}</span>
-                                    {{- else -}}
-                                        {{.Text}}
-                                    {{- end -}}
+            {{if .Error}}
+                <p class="result-empty">Correct the form error and generate again.</p>
+            {{else if or .Art .Lines}}
+                <div class="art-viewport" data-color="{{.Color}}" tabindex="0" role="group" aria-label="ASCII art output">
+                    {{if .Art}}
+                        <figure class="art-container align-{{if .Alignment}}{{.Alignment}}{{else}}left{{end}}">
+                            <pre class="color-{{.Color}}"><code>{{.Art}}</code></pre>
+                        </figure>
+                    {{else}}
+                        {{- range .Lines -}}
+                            <figure class="art-container align-{{if $.Alignment}}{{$.Alignment}}{{else}}left{{end}}">
+                                {{- range .Blocks -}}
+                                    <pre class="{{if and .Justify (eq $.Alignment "justify")}}justify-space{{end}}"><code{{if $.ColorWholeResult}} class="color-{{$.Color}}"{{end}}>{{- range $index, $row := .Rows -}}
+                                        {{- if gt $index 0}}{{"\n"}}{{end -}}
+                                        {{- range $row.Segments -}}
+                                            {{- if .Colored -}}
+                                                <span class="color-{{$.Color}}">{{.Text}}</span>
+                                            {{- else -}}
+                                                {{.Text}}
+                                            {{- end -}}
+                                        {{- end -}}
+                                    {{- end -}}</code></pre>
                                 {{- end -}}
-                            {{- end -}}</code></pre>
+                            </figure>
                         {{- end -}}
-                    </figure>
-                {{- end -}}
+                    {{end}}
+                </div>
             {{else}}
-                <p><em>Your ASCII art will appear here after clicking "Generate ASCII Art".</em></p>
+                <p class="result-empty">Your ASCII art will appear here after you generate it.</p>
             {{end}}
         </section>
     </main>
 
-    <br>
-    <hr>
-
-    <footer>
-        <p><small>&copy; ASCII Art Web &bull; Powered by Go</small></p>
+    <footer class="site-footer">
+        <div class="container"><small>&copy; ASCII Art Web &bull; Powered by Go</small></div>
     </footer>
 </body>
 </html>

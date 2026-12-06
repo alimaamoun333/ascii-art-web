@@ -5,6 +5,7 @@ import (
 	"ascii-art-web/internal/renderer"
 	"errors"
 	"html"
+	"html/template"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -39,9 +40,11 @@ func TestHome(t *testing.T) {
 	if !strings.Contains(body, "ASCII Art Generator") {
 		t.Errorf("expected response body to contain 'ASCII Art Generator', got %q", body)
 	}
-	if !strings.Contains(body, "></textarea>") {
+	if !strings.Contains(body, ">\n</textarea>") {
 		t.Errorf("expected empty textarea on home page, got %q", body)
 	}
+	assertSelectedOptions(t, body, "standard", "left", "black")
+	assertTargetValue(t, body, "")
 }
 
 func TestGenerate_MethodNotAllowed(t *testing.T) {
@@ -96,6 +99,7 @@ func TestGenerate_InvalidBanner(t *testing.T) {
 			if !strings.Contains(recorder.Body.String(), "Invalid banner") {
 				t.Errorf("expected body to contain 'Invalid banner', got %q", recorder.Body.String())
 			}
+			assertFormError(t, recorder)
 		})
 	}
 }
@@ -129,6 +133,7 @@ func TestGenerate_EmptyText(t *testing.T) {
 			if !strings.Contains(recorder.Body.String(), "Text cannot be empty") {
 				t.Errorf("expected body to contain 'Text cannot be empty', got %q", recorder.Body.String())
 			}
+			assertFormError(t, recorder)
 		})
 	}
 }
@@ -169,6 +174,7 @@ func TestGenerate_UnsupportedCharacter(t *testing.T) {
 			if !strings.Contains(recorder.Body.String(), "Unsupported character") {
 				t.Errorf("expected body to contain 'Unsupported character', got %q", recorder.Body.String())
 			}
+			assertFormError(t, recorder)
 		})
 	}
 }
@@ -206,7 +212,7 @@ func TestGenerate_Success(t *testing.T) {
 			if !strings.Contains(body, `<figure class="art-container align-left">`) {
 				t.Error("expected container with default align-left class")
 			}
-			if !strings.Contains(body, ">Hello 123!</textarea>") {
+			if !strings.Contains(body, ">\nHello 123!</textarea>") {
 				t.Error("expected submitted text to be preserved in textarea")
 			}
 		})
@@ -235,7 +241,7 @@ func TestGenerate_Success(t *testing.T) {
 			if !strings.Contains(body, `<figure class="art-container align-left">`) {
 				t.Error("expected container with default align-left class")
 			}
-			if !strings.Contains(body, ">Hello 123!</textarea>") {
+			if !strings.Contains(body, ">\nHello 123!</textarea>") {
 				t.Error("expected submitted text to be preserved in textarea")
 			}
 		})
@@ -260,7 +266,7 @@ func TestGenerate_Success(t *testing.T) {
 			if !strings.Contains(body, `<figure class="art-container align-center">`) {
 				t.Error("expected container with align-center class")
 			}
-			if !strings.Contains(body, ">Hello 123!</textarea>") {
+			if !strings.Contains(body, ">\nHello 123!</textarea>") {
 				t.Error("expected submitted text to be preserved in textarea")
 			}
 		})
@@ -274,6 +280,7 @@ func TestGenerate_PreserveInput(t *testing.T) {
 	}{
 		{name: "standard text", text: "Hello 123!"},
 		{name: "multiline text", text: "Hello\nWorld"},
+		{name: "leading newline", text: "\nHello"},
 		{name: "special characters", text: "Text with & < > \" ' symbols"},
 	}
 
@@ -294,11 +301,150 @@ func TestGenerate_PreserveInput(t *testing.T) {
 			}
 
 			body := recorder.Body.String()
-			expected := ">" + html.EscapeString(tc.text) + "</textarea>"
+			expected := ">\n" + html.EscapeString(tc.text) + "</textarea>"
 			if !strings.Contains(body, expected) {
 				t.Errorf("expected textarea to contain %q, not found in body", expected)
 			}
 		})
+	}
+}
+
+func TestGenerate_PreservesFormState(t *testing.T) {
+	const text = "\r\nHello <x> & \"'"
+	const target = "<x> & \"'"
+	rec := submitForm(url.Values{
+		"text": {text}, "banner": {"shadow"}, "alignment": {"center"}, "color": {"cyan"}, "target": {target},
+	})
+	if rec.Code != http.StatusOK || rec.Header().Get("Content-Type") != "text/html; charset=utf-8" {
+		t.Fatalf("expected an HTML 200 response, got %d (%s)", rec.Code, rec.Header().Get("Content-Type"))
+	}
+
+	body := rec.Body.String()
+	assertSelectedOptions(t, body, "shadow", "center", "cyan")
+	assertTargetValue(t, body, target)
+	if !strings.Contains(body, ">\n"+html.EscapeString(strings.ReplaceAll(text, "\r\n", "\n"))+"</textarea>") {
+		t.Error("expected normalized and escaped text, including its leading newline")
+	}
+	if strings.Contains(body, target) || strings.Contains(body, `role="alert"`) {
+		t.Error("unexpected raw user input or error alert in a successful response")
+	}
+}
+
+func TestGenerate_PreservesSafeFormStateAfterError(t *testing.T) {
+	const unsupported = `unsupported" data-untrusted="injected`
+	const target = `<x> & "'`
+	const text = "Hello World"
+	tests := []struct {
+		name, input, banner, alignment, color, field, message string
+		wantBanner, wantAlignment, wantColor                  string
+	}{
+		{"empty text", " \r\n", "thinkertoy", "right", "magenta", "text", "Text cannot be empty", "thinkertoy", "right", "magenta"},
+		{"invalid banner", text, unsupported, "center", "cyan", "banner", "Invalid banner", "standard", "center", "cyan"},
+		{"invalid color and alignment", text, "shadow", unsupported, unsupported, "color", "Invalid color", "shadow", "left", "black"},
+		{"target too long", "Hi", "shadow", "justify", "red", "target", "Target cannot be longer than text", "shadow", "justify", "red"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := submitForm(url.Values{
+				"text": {tc.input}, "banner": {tc.banner}, "alignment": {tc.alignment}, "color": {tc.color}, "target": {target},
+			})
+			assertFormError(t, rec)
+			body := rec.Body.String()
+			assertSelectedOptions(t, body, tc.wantBanner, tc.wantAlignment, tc.wantColor)
+			assertTargetValue(t, body, target)
+			expectedText := ">\n" + html.EscapeString(strings.ReplaceAll(tc.input, "\r\n", "\n")) + "</textarea>"
+			if !strings.Contains(body, expectedText) || !strings.Contains(body, tc.message) {
+				t.Error("expected the submitted text and its validation message")
+			}
+			start := strings.Index(body, `id="`+tc.field+`"`)
+			if start < 0 {
+				t.Fatalf("missing invalid field %q", tc.field)
+			}
+			field, _, _ := strings.Cut(body[start:], ">")
+			if !strings.Contains(field, `aria-invalid="true"`) || !strings.Contains(field, "form-error-message") {
+				t.Errorf("invalid field missing its error association: %s", field)
+			}
+			if strings.Contains(body, "data-untrusted") || strings.Contains(body, target) {
+				t.Error("unsupported option value or raw target was reflected")
+			}
+		})
+	}
+}
+
+func TestGenerate_WholeResultColor(t *testing.T) {
+	tests := []struct {
+		alignment, target, wholeColorTag string
+		hasTargetSpans                   bool
+	}{
+		{alignment: "left", wholeColorTag: "pre"},
+		{alignment: "center", wholeColorTag: "pre"},
+		{alignment: "right", wholeColorTag: "pre"},
+		{alignment: "justify", wholeColorTag: "code"},
+		{alignment: "justify", target: " ", wholeColorTag: "code"},
+		{alignment: "justify", target: "Go", hasTargetSpans: true},
+		{alignment: "justify", target: "XX"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.alignment+"/"+tc.target, func(t *testing.T) {
+			rec := submitForm(url.Values{
+				"text": {"Hi Go"}, "banner": {"standard"}, "alignment": {tc.alignment}, "color": {"red"}, "target": {tc.target},
+			})
+			if rec.Code != http.StatusOK {
+				t.Fatalf("expected 200, got %d", rec.Code)
+			}
+			body := rec.Body.String()
+			hasColoredPre := strings.Contains(body, `<pre class="color-red">`)
+			hasColoredCode := strings.Contains(body, `<code class="color-red">`)
+			hasColoredSpan := strings.Contains(body, `<span class="color-red">`)
+			if hasColoredPre != (tc.wholeColorTag == "pre") || hasColoredCode != (tc.wholeColorTag == "code") || hasColoredSpan != tc.hasTargetSpans {
+				t.Errorf("unexpected color placement: pre=%t, code=%t, span=%t", hasColoredPre, hasColoredCode, hasColoredSpan)
+			}
+			if tc.alignment == "justify" && !strings.Contains(body, `<pre class="justify-space">`) {
+				t.Error("the eligible interword gap should remain marked for justification")
+			}
+		})
+	}
+}
+
+func submitForm(values url.Values) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodPost, "/ascii-art", strings.NewReader(values.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rec := httptest.NewRecorder()
+	Generate(rec, req)
+	return rec
+}
+
+func assertSelectedOptions(t *testing.T, body string, values ...string) {
+	t.Helper()
+	if count := strings.Count(body, " selected>"); count != len(values) {
+		t.Errorf("expected %d selected options, got %d", len(values), count)
+	}
+	for _, value := range values {
+		if !strings.Contains(body, `<option value="`+value+`" selected>`) {
+			t.Errorf("expected option %q to be selected", value)
+		}
+	}
+}
+
+func assertTargetValue(t *testing.T, body, value string) {
+	t.Helper()
+	_, target, found := strings.Cut(body, `name="target"`)
+	if !found || !strings.HasPrefix(strings.TrimSpace(target), `value="`+html.EscapeString(value)+`"`) {
+		t.Errorf("expected the target field to contain %q", value)
+	}
+}
+
+func assertFormError(t *testing.T, rec *httptest.ResponseRecorder) {
+	t.Helper()
+	if rec.Code != http.StatusBadRequest || rec.Header().Get("Content-Type") != "text/html; charset=utf-8" {
+		t.Fatalf("expected an HTML 400 response, got %d (%s)", rec.Code, rec.Header().Get("Content-Type"))
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, `class="form-error" role="alert"`) || !strings.Contains(body, `id="form-error-message"`) {
+		t.Error("expected an inline alert with a message")
+	}
+	if strings.Contains(body, `class="art-viewport"`) || strings.Contains(body, "<pre") {
+		t.Error("error response contains generated artwork")
 	}
 }
 
@@ -673,8 +819,35 @@ func TestHome_TemplateFailure(t *testing.T) {
 
 	Home(rec, req)
 
-	if rec.Code != http.StatusInternalServerError {
-		t.Errorf("expected status 500, got %d", rec.Code)
+	assertSafeServerError(t, rec)
+}
+
+func TestGenerate_TemplateExecutionFailure(t *testing.T) {
+	oldTmpl, oldErr, oldOnce := tmpl, tmplErr, tmplOnce
+	defer func() {
+		tmpl, tmplErr, tmplOnce = oldTmpl, oldErr, oldOnce
+	}()
+	tmplOnce = new(sync.Once)
+	tmplOnce.Do(func() {
+		tmpl = template.Must(template.New("broken").Parse("Partial page {{.MissingField}}"))
+		tmplErr = nil
+	})
+
+	t.Run("successful generation", func(t *testing.T) {
+		assertSafeServerError(t, submitForm(url.Values{"text": {"Hi"}, "banner": {"standard"}}))
+	})
+	t.Run("validation error", func(t *testing.T) {
+		assertSafeServerError(t, submitForm(url.Values{}))
+	})
+}
+
+func assertSafeServerError(t *testing.T, rec *httptest.ResponseRecorder) {
+	t.Helper()
+	if rec.Code != http.StatusInternalServerError || rec.Body.String() != "Internal Server Error\n" {
+		t.Errorf("expected safe 500 response, got %d with body %q", rec.Code, rec.Body.String())
+	}
+	if got := rec.Header().Get("Content-Type"); got != "text/plain; charset=utf-8" {
+		t.Errorf("expected plain-text fallback, got %q", got)
 	}
 }
 

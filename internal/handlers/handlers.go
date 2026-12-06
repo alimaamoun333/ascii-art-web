@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"errors"
 	"html/template"
+	"log"
 	"net/http"
 	"strings"
 	"sync"
@@ -17,11 +18,24 @@ var (
 )
 
 type PageData struct {
-	Art       string
-	Lines     []renderer.RenderedLine
-	Color     string
-	Alignment string
-	Input     string
+	Art              string
+	Lines            []renderer.RenderedLine
+	Input            string
+	Banner           string
+	Alignment        string
+	Color            string
+	Target           string
+	ColorWholeResult bool
+	Error            *formError
+}
+
+type formError struct {
+	Field   string
+	Message string
+}
+
+func defaultPageData() PageData {
+	return PageData{Banner: "standard", Alignment: "left", Color: "black"}
 }
 
 func Home(w http.ResponseWriter, r *http.Request) {
@@ -35,15 +49,7 @@ func Home(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	data := PageData{
-		Art: "",
-	}
-
-	err := renderPage(w, data)
-	if err != nil {
-		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
-		return
-	}
+	renderPage(w, http.StatusOK, defaultPageData())
 }
 
 func Generate(w http.ResponseWriter, r *http.Request) {
@@ -52,80 +58,82 @@ func Generate(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	text := r.FormValue("text")
-	text = strings.ReplaceAll(text, "\r\n", "\n")
-	if strings.TrimSpace(text) == "" {
-		http.Error(w, "Text cannot be empty", http.StatusBadRequest)
+	data := defaultPageData()
+	data.Input = strings.ReplaceAll(r.FormValue("text"), "\r\n", "\n")
+	data.Target = strings.ReplaceAll(r.FormValue("target"), "\r\n", "\n")
+	banner := r.FormValue("banner")
+	alignment := r.FormValue("alignment")
+	submittedColor := r.FormValue("color")
+
+	data.Alignment = validateAlignment(alignment)
+	bannerValid := validBanner(banner)
+	if bannerValid {
+		data.Banner = banner
+	}
+	color, colorErr := validateColor(submittedColor)
+	if colorErr == nil {
+		data.Color = color
+	}
+
+	if strings.TrimSpace(data.Input) == "" {
+		renderFormError(w, data, "text", "Text cannot be empty. Enter text to generate ASCII art.")
 		return
 	}
-	bannerName := r.FormValue("banner")
-	switch bannerName {
-	case "standard", "shadow", "thinkertoy":
-		// Supported banner.
-	default:
-		http.Error(w, "Invalid banner", http.StatusBadRequest)
+	if !bannerValid {
+		renderFormError(w, data, "banner", "Invalid banner. Choose Standard, Shadow, or Thinkertoy.")
 		return
 	}
-	color := r.FormValue("color")
-	color, err := validateColor(color)
+	if colorErr != nil {
+		renderFormError(w, data, "color", "Invalid color. Choose a color from the list.")
+		return
+	}
+	if len(data.Target) > len(data.Input) {
+		renderFormError(w, data, "target", "Target cannot be longer than text. Shorten the target or leave it blank.")
+		return
+	}
+	shapes, err := renderer.GetShapes(data.Banner)
 	if err != nil {
-		http.Error(w, "Invalid color", http.StatusBadRequest)
+		internalServerError(w, err)
 		return
 	}
-	alignment := validateAlignment(r.FormValue("alignment"))
-	target := r.FormValue("target")
-	target = strings.ReplaceAll(target, "\r\n", "\n")
-	if len(target) > len(text) {
-		http.Error(w, "Target cannot be longer than text", http.StatusBadRequest)
+	if err := validateTarget(data.Target, shapes); err != nil {
+		if errors.Is(err, renderer.ErrUnsupportedCharacter) {
+			renderFormError(w, data, "target", "Unsupported character in the target. Use printable ASCII characters.")
+		} else {
+			internalServerError(w, err)
+		}
 		return
 	}
-	shapes, err := renderer.GetShapes(bannerName)
-	if err != nil {
-		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
-		return
+
+	target := data.Target
+	data.ColorWholeResult = strings.TrimSpace(target) == ""
+	if data.ColorWholeResult {
+		target = ""
 	}
-	err = validateTarget(target, shapes)
+	if data.Alignment == "justify" || !data.ColorWholeResult {
+		data.Lines, err = renderer.GenerateBlocks(data.Input, data.Banner, target)
+	} else {
+		data.Art, err = renderer.GenerateArt(data.Input, data.Banner)
+	}
 	if err != nil {
 		if errors.Is(err, renderer.ErrUnsupportedCharacter) {
-			http.Error(w, "Unsupported character", http.StatusBadRequest)
-			return
+			renderFormError(w, data, "text", "Unsupported character in the text. Use printable ASCII characters and newlines.")
+		} else {
+			internalServerError(w, err)
 		}
-		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
-		return
-	}
-	data := PageData{Color: color, Alignment: alignment, Input: text}
-	if alignment == "justify" || strings.TrimSpace(target) != "" {
-		artLines, err := renderer.GenerateBlocks(text, bannerName, target)
-		if err != nil {
-			if errors.Is(err, renderer.ErrUnsupportedCharacter) {
-				http.Error(w, "Unsupported character", http.StatusBadRequest)
-				return
-			}
-			http.Error(w, "Internal Server Error", http.StatusInternalServerError)
-			return
-		}
-		data.Lines = artLines
-
-	} else {
-		art, err := renderer.GenerateArt(text, bannerName)
-		if err != nil {
-			if errors.Is(err, renderer.ErrUnsupportedCharacter) {
-				http.Error(w, "Unsupported character", http.StatusBadRequest)
-				return
-			}
-
-			http.Error(w, "Internal Server Error", http.StatusInternalServerError)
-			return
-		}
-		data.Art = art
-	}
-
-	err = renderPage(w, data)
-	if err != nil {
-		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 		return
 	}
 
+	renderPage(w, http.StatusOK, data)
+}
+
+func validBanner(banner string) bool {
+	switch banner {
+	case "standard", "shadow", "thinkertoy":
+		return true
+	default:
+		return false
+	}
 }
 
 func validateColor(color string) (string, error) {
@@ -138,6 +146,7 @@ func validateColor(color string) (string, error) {
 		return "", errors.New("invalid color")
 	}
 }
+
 func validateTarget(target string, shapes map[rune][]string) error {
 	for _, char := range target {
 		if char == '\n' {
@@ -160,26 +169,38 @@ func validateAlignment(alignment string) string {
 	}
 }
 
-func renderPage(w http.ResponseWriter, data PageData) error {
+func renderFormError(w http.ResponseWriter, data PageData, field, message string) {
+	data.Error = &formError{Field: field, Message: message}
+	renderPage(w, http.StatusBadRequest, data)
+}
+
+func internalServerError(w http.ResponseWriter, err error) {
+	log.Printf("ASCII art request failed: %v", err)
+	http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+}
+
+func renderPage(w http.ResponseWriter, status int, data PageData) {
 	tmplOnce.Do(func() {
 		tmpl, tmplErr = template.ParseFiles("templates/index.html")
 	})
 	if tmplErr != nil {
-		return tmplErr
+		internalServerError(w, tmplErr)
+		return
 	}
 	if tmpl == nil {
-		return errors.New("template not loaded")
+		internalServerError(w, errors.New("template not loaded"))
+		return
 	}
 
 	var buf bytes.Buffer
-	err := tmpl.Execute(&buf, data)
-	if err != nil {
-		return err
+	if err := tmpl.Execute(&buf, data); err != nil {
+		internalServerError(w, err)
+		return
 	}
 
-	_, err = buf.WriteTo(w)
-	if err != nil {
-		return err
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(status)
+	if _, err := buf.WriteTo(w); err != nil {
+		log.Printf("Writing ASCII art response failed: %v", err)
 	}
-	return nil
 }
