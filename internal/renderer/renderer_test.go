@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -1031,6 +1032,59 @@ func TestRenderBlocks(t *testing.T) {
 			},
 		},
 		{
+			name: "disjoint and adjacent selections with repeated uncolored glyphs",
+			blocks: []justify.TextBlock{
+				{
+					Segments: []justify.Segment{
+						{Text: "A"},
+						{Text: "A", Colored: true},
+						{Text: "B", Colored: true},
+						{Text: "A"},
+						{Text: "B", Colored: true},
+					},
+				},
+			},
+			expected: []RenderedBlock{
+				{
+					Rows: makeExpectedRows(func(i int) []Segment {
+						a, b := shapes['A'][i], shapes['B'][i]
+						return []Segment{
+							{Text: a},
+							{Text: a + b, Colored: true},
+							{Text: a},
+							{Text: b, Colored: true},
+						}
+					}),
+				},
+			},
+		},
+		{
+			name: "multiline block with selection spanning CRLF and a blank line",
+			blocks: []justify.TextBlock{
+				{
+					Segments: []justify.Segment{
+						{Text: "A"},
+						{Text: "B\r\n\nA", Colored: true},
+						{Text: "B\n"},
+					},
+				},
+			},
+			expected: []RenderedBlock{
+				{
+					Rows: slices.Concat(
+						makeExpectedRows(func(i int) []Segment {
+							return []Segment{{Text: shapes['A'][i]}, {Text: shapes['B'][i], Colored: true}}
+						}),
+						makeExpectedRows(func(int) []Segment { return []Segment{} }),
+						makeExpectedRows(func(i int) []Segment {
+							return []Segment{{Text: shapes['A'][i], Colored: true}, {Text: shapes['B'][i]}}
+						}),
+						makeExpectedRows(func(int) []Segment { return []Segment{} }),
+					),
+				},
+			},
+		},
+		{
 			name: "single space block with justify true",
 			blocks: []justify.TextBlock{
 				{
@@ -1221,6 +1275,62 @@ func TestRenderBlocks(t *testing.T) {
 	}
 }
 
+func TestGenerateBlocksPreservesSelectionAcrossWordBoundary(t *testing.T) {
+	shapes, err := GetShapes("standard")
+	if err != nil {
+		t.Fatal(err)
+	}
+	helloPrefix, err := RenderLine(shapes, "Hell")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tests := []struct {
+		name       string
+		target     string
+		crossesGap bool
+	}{
+		{name: "cross_word_match", target: "o B", crossesGap: true},
+		{name: "both_occurrences_match", target: "B"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			lines, err := GenerateBlocks("Hello BB", "standard", tt.target)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(lines) != 1 || len(lines[0].Blocks) != 3 {
+				t.Fatalf("expected one line with three blocks, got %#v", lines)
+			}
+			blocks := lines[0].Blocks
+			for index, block := range blocks {
+				if block.Justify != (index == 1) || len(block.Rows) != glyphHeight {
+					t.Fatalf("unexpected justification or row count for block %d: %#v", index, block)
+				}
+			}
+			for row := range glyphHeight {
+				finalB := shapes['B'][row]
+				wantFirst := []Segment{{Text: helloPrefix[row] + shapes['o'][row]}}
+				wantLast := []Segment{{Text: finalB + finalB, Colored: true}}
+				if tt.crossesGap {
+					wantFirst = []Segment{{Text: helloPrefix[row]}, {Text: shapes['o'][row], Colored: true}}
+					wantLast = []Segment{{Text: finalB, Colored: true}, {Text: finalB}}
+				}
+				want := [][]Segment{
+					wantFirst,
+					{{Text: shapes[' '][row], Colored: tt.crossesGap}},
+					wantLast,
+				}
+				for index, block := range blocks {
+					if got := block.Rows[row].Segments; !reflect.DeepEqual(got, want[index]) {
+						t.Fatalf("block %d row %d: got %+v, want %+v", index, row, got, want[index])
+					}
+				}
+			}
+		})
+	}
+}
+
 func TestPlainText_BlockHeightAndBlankLines(t *testing.T) {
 	const input = "  Hi Go \n\n\nEnd"
 	for _, banner := range []string{"standard", "shadow", "thinkertoy"} {
@@ -1231,6 +1341,15 @@ func TestPlainText_BlockHeightAndBlankLines(t *testing.T) {
 			}
 			if len(lines) != 4 || len(lines[1].Blocks) != 0 || len(lines[2].Blocks) != 0 {
 				t.Fatal("expected four logical lines with two empty block lists in the middle")
+			}
+			wantJustify := []bool{false, false, false, true, false, false}
+			if len(lines[0].Blocks) != len(wantJustify) {
+				t.Fatalf("first line has %d blocks, want %d", len(lines[0].Blocks), len(wantJustify))
+			}
+			for i, want := range wantJustify {
+				if got := lines[0].Blocks[i].Justify; got != want {
+					t.Errorf("first line block %d Justify = %t, want %t", i, got, want)
+				}
 			}
 			for lineIndex, line := range lines {
 				for blockIndex, block := range line.Blocks {

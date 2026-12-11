@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"unicode/utf8"
 )
 
 const glyphHeight = 8
@@ -206,71 +207,65 @@ func SegmentRow(row string, coloredRanges []layout.Boundary) ([]Segment, error) 
 	return segments, nil
 }
 
-func RenderSelected(shapes map[rune][]string, text string, target string) ([]Row, error) {
-
-	// 1. Normalize newlines for all operations.
-	text = strings.ReplaceAll(text, "\r\n", "\n")
-
-	// 2. Render the original text.
-	rendered, err := Render(shapes, text)
-	if err != nil {
-		return nil, err
-	}
-
-	// 3. Calculate character boundaries for every row.
-	boundaries, err := layout.CalculateMultilineBoundaries(shapes, text)
-	if err != nil {
-		return nil, err
-	}
-
-	// 4. Separate logical lines.
-	lines := strings.Split(text, "\n")
-
-	result := []Row{}
-
-	// 5. Process each logical line independently.
-	for lineIndex, line := range lines {
-
-		ranges := layout.FindRanges(line, target)
-		mergedRanges := layout.MergeRanges(ranges)
-
-		// 6. Process the eight rendered rows of this line.
-		for rowIndex := range glyphHeight {
-
-			actualRowIndex := lineIndex*glyphHeight + rowIndex
-			renderedRow := rendered[actualRowIndex]
-
-			rowBoundaries := boundaries[lineIndex][rowIndex]
-
-			coloredRanges := []layout.Boundary{}
-
-			// Convert character ranges to rendered columns.
-			for _, match := range mergedRanges {
-				converted, err := layout.CharacterRangeToRenderedRange(
-					rowBoundaries,
-					match.Start,
-					match.End,
-				)
-				if err != nil {
-					return nil, err
-				}
-
-				coloredRanges = append(coloredRanges, converted)
-			}
-
-			// 7. Split the rendered row into segments.
-			segments, err := SegmentRow(renderedRow, coloredRanges)
-			if err != nil {
-				return nil, err
-			}
-
-			result = append(result, Row{
-				Segments: segments,
-			})
+func renderWithRanges(shapes map[rune][]string, text string, ranges []layout.Boundary) ([]Row, error) {
+	var rendered []string
+	if text == "" {
+		rendered = make([]string, glyphHeight)
+	} else {
+		var err error
+		rendered, err = RenderLine(shapes, text)
+		if err != nil {
+			return nil, err
 		}
 	}
 
-	// 8. Return all rendered rows.
+	boundaries, err := layout.CalculateCharacterBoundaries(shapes, text)
+	if err != nil {
+		return nil, err
+	}
+
+	rows := make([]Row, 0, glyphHeight)
+	coloredRanges := make([]layout.Boundary, len(ranges))
+	for rowIndex, row := range rendered {
+		for i, selected := range ranges {
+			converted, err := layout.CharacterRangeToRenderedRange(
+				boundaries[rowIndex], selected.Start, selected.End,
+			)
+			if err != nil {
+				return nil, err
+			}
+			coloredRanges[i] = converted
+		}
+
+		segments, err := SegmentRow(row, coloredRanges)
+		if err != nil {
+			return nil, err
+		}
+		rows = append(rows, Row{Segments: segments})
+	}
+	return rows, nil
+}
+
+func RenderSelected(shapes map[rune][]string, text string, target string) ([]Row, error) {
+	if text == "" {
+		return nil, ErrEmptyText
+	}
+	text = strings.ReplaceAll(text, "\r\n", "\n")
+
+	result := []Row{}
+	for _, line := range strings.Split(text, "\n") {
+		matches := layout.MergeRanges(layout.FindRanges(line, target))
+		ranges := make([]layout.Boundary, len(matches))
+		for i, match := range matches {
+			// FindRanges returns byte offsets, which are character indices for banner ASCII.
+			ranges[i] = layout.Boundary(match)
+		}
+		rows, err := renderWithRanges(shapes, line, ranges)
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, rows...)
+	}
 	return result, nil
 }
 
@@ -279,28 +274,37 @@ func RenderBlocks(shapes map[rune][]string, blocks []justify.TextBlock) ([]Rende
 
 	for _, block := range blocks {
 		var text strings.Builder
-		target := ""
+		var ranges []layout.Boundary
+		position := 0
 
 		for _, segment := range block.Segments {
 			text.WriteString(segment.Text)
+			end := position + utf8.RuneCountInString(segment.Text)
 
-			if target == "" && segment.Colored {
-				target = segment.Text
+			if segment.Colored && position < end {
+				if last := len(ranges) - 1; last >= 0 && ranges[last].End == position {
+					ranges[last].End = end
+				} else {
+					ranges = append(ranges, layout.Boundary{Start: position, End: end})
+				}
 			}
+			position = end
 		}
 
 		blockText := text.String()
+		if blockText == "" {
+			return nil, fmt.Errorf("render text block: %w", ErrEmptyText)
+		}
 
 		// Render each space independently.
-		if len(blockText) > 0 && strings.Trim(blockText, " ") == "" {
+		if strings.Trim(blockText, " ") == "" {
 			for _, segment := range block.Segments {
+				var spaceRanges []layout.Boundary
+				if segment.Colored {
+					spaceRanges = []layout.Boundary{{Start: 0, End: 1}}
+				}
 				for range segment.Text {
-					spaceTarget := ""
-					if segment.Colored {
-						spaceTarget = " "
-					}
-
-					rows, err := RenderSelected(shapes, " ", spaceTarget)
+					rows, err := renderWithRanges(shapes, " ", spaceRanges)
 					if err != nil {
 						return nil, err
 					}
@@ -314,9 +318,40 @@ func RenderBlocks(shapes map[rune][]string, blocks []justify.TextBlock) ([]Rende
 			continue
 		}
 
-		rows, err := RenderSelected(shapes, blockText, target)
-		if err != nil {
-			return nil, fmt.Errorf("render text block: %w", err)
+		var rows []Row
+		lineStart := 0
+		// GenerateBlocks supplies single-line blocks. Direct callers can supply newlines.
+		for rawLine := range strings.SplitAfterSeq(blockText, "\n") {
+			line, hasNewline := strings.CutSuffix(rawLine, "\n")
+			if hasNewline {
+				line = strings.TrimSuffix(line, "\r")
+			}
+
+			lineRanges := ranges
+			if line != blockText {
+				lineRanges = nil
+				lineEnd := lineStart + utf8.RuneCountInString(line)
+				for len(ranges) > 0 && ranges[0].End <= lineStart {
+					ranges = ranges[1:]
+				}
+				for _, selected := range ranges {
+					if selected.Start >= lineEnd {
+						break
+					}
+					start := max(selected.Start, lineStart)
+					end := min(selected.End, lineEnd)
+					if start < end {
+						lineRanges = append(lineRanges, layout.Boundary{Start: start - lineStart, End: end - lineStart})
+					}
+				}
+				lineStart += utf8.RuneCountInString(rawLine)
+			}
+
+			lineRows, err := renderWithRanges(shapes, line, lineRanges)
+			if err != nil {
+				return nil, fmt.Errorf("render text block: %w", err)
+			}
+			rows = append(rows, lineRows...)
 		}
 
 		rendered = append(rendered, RenderedBlock{
